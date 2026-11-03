@@ -1,0 +1,15 @@
+fastapi
+uvicorn[standard]
+pydantic-settings
+pytest
+httpx
+openai
+python-multipart
+pgvector
+psycopg[binary]
+psycopg
+sqlalchemy
+alembic
+pypdf
+sentence-transformers
+uuid
