@@ -1,10 +1,8 @@
 from uuid import UUID
 
 from sqlalchemy.orm import Session
-from torch import chunk
 
 from app.models import DocumentChunk
-
 
 
 def store_chunks(

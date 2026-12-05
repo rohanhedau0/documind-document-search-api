@@ -6,10 +6,10 @@ httpx
 openai
 python-multipart
 pgvector
-psycopg[binary]
-psycopg
+psycopg2-binary
 sqlalchemy
 alembic
 pypdf
-sentence-transformers
-uuid
+fastembed
+pwdlib[argon2]
+google-genai

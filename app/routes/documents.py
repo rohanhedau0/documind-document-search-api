@@ -1,12 +1,13 @@
-
 from pathlib import Path
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.auth import current_user
 from app.database import get_db
-from app.models import Document
+from app.models import Document, User
 from app.services.ingestion import ingest_document
 
 router = APIRouter(prefix="/v1/documents", tags=["documents"])
@@ -19,6 +20,7 @@ MAX_FILE_SIZE = 10 * 1024 * 1024  # 10 MiB
 async def upload_document(
     file: UploadFile = File(...),
     db: Session = Depends(get_db),
+    user: User = Depends(current_user),
 ):
     filename = Path(file.filename or "").name
 
@@ -51,7 +53,7 @@ async def upload_document(
 
         document = Document(
             id=document_id,
-            owner_id=None,  # Temporary until authentication is implemented.
+            owner_id=user.id,
             filename=filename[:255],
             storage_key=str(stored_path),
             status="uploaded",
@@ -79,8 +81,6 @@ async def upload_document(
             pdf_path=stored_path,
         )
     except Exception:
-        # The ingestion service records the failure status when possible.
-        # Keep the uploaded PDF so the failure can be investigated.
         raise HTTPException(
             status_code=500,
             detail=(
@@ -96,3 +96,46 @@ async def upload_document(
         "chunks_created": chunk_count,
         "message": "PDF uploaded and processed successfully.",
     }
+
+
+@router.get("")
+def list_documents(
+    db: Session = Depends(get_db),
+    user: User = Depends(current_user),
+):
+    docs = db.scalars(
+        select(Document)
+        .where(Document.owner_id == user.id)
+        .order_by(Document.created_at.desc())
+    ).all()
+    return [
+        {
+            "id": str(d.id),
+            "filename": d.filename,
+            "status": d.status,
+            "error_message": d.error_message,
+        }
+        for d in docs
+    ]
+
+
+@router.delete("/{document_id}")
+def delete_document(
+    document_id: UUID,
+    db: Session = Depends(get_db),
+    user: User = Depends(current_user),
+):
+    document = db.scalar(
+        select(Document).where(
+            Document.id == document_id,
+            Document.owner_id == user.id,
+        )
+    )
+    if document is None:
+        raise HTTPException(status_code=404, detail="Document not found.")
+
+    stored_path = Path(document.storage_key)
+    db.delete(document)
+    db.commit()
+    stored_path.unlink(missing_ok=True)
+    return {"ok": True, "deleted_id": str(document_id)}

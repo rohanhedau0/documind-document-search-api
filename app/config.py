@@ -5,8 +5,9 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 class Settings(BaseSettings):
     app_name: str = "DocuMind API"
-    environment: str = "development"
+    environment: Literal["development", "production", "test"] = "development"
     database_url: str
+    allowed_origins: str = "http://127.0.0.1:8000,http://localhost:8000"
     openai_api_key: str | None = None
     embedding_provider: Literal["openai", "mock", "local"] = "openai"
     embedding_model: str = "text-embedding-3-small"

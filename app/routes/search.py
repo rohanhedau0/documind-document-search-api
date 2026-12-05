@@ -5,7 +5,8 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.database import get_db
-from app.models import Document, DocumentChunk
+from app.models import Document, DocumentChunk, User
+from app.auth import current_user
 from app.services.embeddings import embed_texts
 
 router = APIRouter(prefix="/v1/search", tags=["search"])
@@ -20,6 +21,7 @@ class SearchRequest(BaseModel):
 def search_documents(
     request: SearchRequest,
     db: Session = Depends(get_db),
+    user: User = Depends(current_user),
 ):
     if not request.query.strip():
         raise HTTPException(
@@ -41,7 +43,7 @@ def search_documents(
             Document,
             Document.id == DocumentChunk.document_id,
         )
-        .where(DocumentChunk.embedding.is_not(None))
+        .where(DocumentChunk.embedding.is_not(None), Document.owner_id == user.id)
         .order_by(distance)
         .limit(request.limit)
     )

@@ -1,0 +1,290 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>DocuMind</title>
+  <style>
+    :root{font-family:system-ui,Segoe UI,sans-serif;color:#e7edf7;background:#0b1020}
+    *{box-sizing:border-box}
+    body{margin:0}
+    button,input,select{font:inherit}
+    button{cursor:pointer;border:0;border-radius:10px;padding:11px 16px;background:#6366f1;color:white;font-weight:650}
+    button:disabled{opacity:.5;cursor:not-allowed}
+    button.secondary{background:#24314d;color:#d6e0f5}
+    button.danger{background:#7f1d1d;color:#fecaca}
+    input,select{padding:12px;border:1px solid #35405c;border-radius:10px;background:#141e33;color:#fff;width:100%}
+    header{display:flex;align-items:center;justify-content:space-between;padding:18px 30px;border-bottom:1px solid #27334c}
+    h1{font-size:23px;margin:0}
+    .muted{color:#a5b4cd}
+    .panel{background:#141c30;border:1px solid #2b3853;border-radius:18px;padding:24px}
+    #auth{max-width:430px;margin:8vh auto}
+    #auth form{display:grid;gap:14px}
+    #auth h2{margin-top:0}
+    #app{display:none}
+    .layout{display:grid;grid-template-columns:minmax(280px,1fr) minmax(340px,1.2fr);gap:20px;padding:24px;max-width:1400px;margin:auto}
+    .stack{display:grid;gap:18px;align-content:start}
+    .row{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+    .row select{flex:1}
+    .history{max-height:70vh;overflow:auto;display:flex;flex-direction:column;gap:12px}
+    .entry{background:#1d2941;padding:16px;border-radius:12px;white-space:pre-wrap;overflow-wrap:anywhere}
+    .entry strong{display:block;margin-bottom:8px;color:#c7d2fe}
+    .citations{display:flex;flex-wrap:wrap;gap:6px;margin-top:10px;padding-top:10px;border-top:1px solid #2e3d5c}
+    .cite-pill{font-size:12px;background:#11192b;border:1px solid #35476b;color:#b8c7e4;padding:4px 9px;border-radius:999px}
+    #message{min-height:24px;color:#a5b4cd;margin-bottom:0}
+    label{display:block;margin:8px 0}
+    @media(max-width:750px){.layout{grid-template-columns:1fr}.history{max-height:none}}
+  </style>
+</head>
+<body>
+  <header>
+    <h1>◈ DocuMind</h1>
+    <div class="row">
+      <span id="identity" class="muted"></span>
+      <button id="logout" style="display:none">Log out</button>
+    </div>
+  </header>
+
+  <section id="auth" class="panel">
+    <h2 id="authTitle">Welcome back</h2>
+    <p class="muted">Sign in to your private document workspace.</p>
+    <form id="authForm">
+      <input id="email" type="email" autocomplete="email" placeholder="Email address" required>
+      <input id="password" type="password" minlength="12" autocomplete="current-password" placeholder="Password (12+ characters)" required>
+      <button id="authSubmit">Sign in</button>
+    </form>
+    <p id="authError" role="alert"></p>
+    <button id="toggle" type="button" style="background:transparent;padding-left:0">Create an account instead</button>
+  </section>
+
+  <main id="app">
+    <div class="layout">
+      <div class="stack">
+        <section class="panel">
+          <h2>Upload document</h2>
+          <p class="muted">PDF only · up to 10 MB</p>
+          <form id="uploadForm">
+            <input type="file" id="pdf" accept="application/pdf,.pdf" required>
+            <p><button type="submit">Upload PDF</button></p>
+          </form>
+        </section>
+
+        <section class="panel">
+          <h2>Ask a question</h2>
+          <label for="document">Selected document</label>
+          <div class="row">
+            <select id="document"><option value="">All my documents</option></select>
+            <button id="deleteDoc" type="button" class="danger" style="display:none" title="Delete selected PDF">Delete</button>
+          </div>
+          <form id="askForm">
+            <p><input id="question" placeholder="What does this document say about…?" maxlength="2000" required></p>
+            <div class="row">
+              <button id="askButton" type="submit">Ask DocuMind</button>
+              <button id="summaryButton" type="button" class="secondary">Summarize PDF</button>
+            </div>
+          </form>
+          <p id="message" role="status"></p>
+        </section>
+      </div>
+
+      <section class="panel">
+        <h2>Answers</h2>
+        <p class="muted">Your questions, summaries, and page citations appear here.</p>
+        <div id="history" class="history"></div>
+      </section>
+    </div>
+  </main>
+
+  <script>
+    const $ = id => document.getElementById(id);
+    let register = false;
+
+    async function api(url, options = {}) {
+      const r = await fetch(url, { credentials: 'same-origin', ...options });
+      const data = await r.json().catch(() => ({}));
+      if (!r.ok) throw Error(typeof data.detail === 'string' ? data.detail : 'Request failed');
+      return data;
+    }
+
+    function showUser(user) {
+      $('auth').style.display = user ? 'none' : 'block';
+      $('app').style.display = user ? 'block' : 'none';
+      $('logout').style.display = user ? 'inline-block' : 'none';
+      $('identity').textContent = user?.email || '';
+    }
+
+    function entry(item) {
+      const div = document.createElement('div');
+      div.className = 'entry';
+
+      const strong = document.createElement('strong');
+      strong.textContent = item.question;
+
+      const answer = document.createElement('div');
+      answer.textContent = item.answer;
+
+      div.append(strong, answer);
+
+      if (Array.isArray(item.sources) && item.sources.length > 0) {
+        const cites = document.createElement('div');
+        cites.className = 'citations';
+        const seen = new Set();
+        item.sources.forEach(src => {
+          const label = `${src.filename} · Page ${src.page_number}`;
+          if (seen.has(label)) return;
+          seen.add(label);
+          const pill = document.createElement('span');
+          pill.className = 'cite-pill';
+          pill.textContent = label;
+          pill.title = src.text ? src.text.slice(0, 240) + '…' : '';
+          cites.append(pill);
+        });
+        div.append(cites);
+      }
+
+      $('history').append(div);
+    }
+
+    function updateDocActions() {
+      $('deleteDoc').style.display = $('document').value ? 'inline-block' : 'none';
+    }
+
+    async function loadHistory() {
+      try {
+        const id = $('document').value;
+        const h = await api('/v1/ask/history' + (id ? '?document_id=' + encodeURIComponent(id) : ''));
+        $('history').replaceChildren();
+        h.forEach(entry);
+        $('history').scrollTop = $('history').scrollHeight;
+      } catch (e) {
+        $('message').textContent = e.message;
+      }
+    }
+
+    async function loadDocs() {
+      const docs = await api('/v1/documents');
+      $('document').replaceChildren(new Option('All my documents', ''));
+      docs.forEach(d => $('document').add(new Option(`${d.filename} (${d.status})`, d.id)));
+      updateDocActions();
+      await loadHistory();
+    }
+
+    $('toggle').onclick = () => {
+      register = !register;
+      $('authTitle').textContent = register ? 'Create account' : 'Welcome back';
+      $('authSubmit').textContent = register ? 'Sign up' : 'Sign in';
+      $('toggle').textContent = register ? 'Already have an account? Sign in' : 'Create an account instead';
+      $('password').autocomplete = register ? 'new-password' : 'current-password';
+    };
+
+    $('authForm').onsubmit = async e => {
+      e.preventDefault();
+      $('authError').textContent = '';
+      try {
+        const u = await api(register ? '/auth/register' : '/auth/login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ email: $('email').value, password: $('password').value }),
+        });
+        showUser(u);
+        await loadDocs();
+      } catch (e) {
+        $('authError').textContent = e.message;
+      }
+    };
+
+    $('logout').onclick = async () => {
+      await api('/auth/logout', { method: 'POST' });
+      showUser(null);
+      $('history').replaceChildren();
+    };
+
+    $('uploadForm').onsubmit = async e => {
+      e.preventDefault();
+      const file = $('pdf').files[0];
+      if (!file) return;
+      if (file.size > 10 * 1024 * 1024) {
+        $('message').textContent = 'File exceeds 10 MB';
+        return;
+      }
+      const data = new FormData();
+      data.append('file', file);
+      $('message').textContent = 'Uploading and processing…';
+      try {
+        const d = await api('/v1/documents', { method: 'POST', body: data });
+        await loadDocs();
+        $('document').value = d.id;
+        updateDocActions();
+        await loadHistory();
+        $('message').textContent = `Uploaded ${d.filename} (${d.chunks_created} chunks)`;
+      } catch (err) {
+        $('message').textContent = err.message;
+      }
+    };
+
+    $('deleteDoc').onclick = async () => {
+      const id = $('document').value;
+      if (!id) return;
+      try {
+        await api('/v1/documents/' + encodeURIComponent(id), { method: 'DELETE' });
+        $('message').textContent = 'Document deleted';
+        await loadDocs();
+      } catch (err) {
+        $('message').textContent = err.message;
+      }
+    };
+
+    $('document').onchange = () => {
+      updateDocActions();
+      loadHistory();
+    };
+
+    async function submitQuestion(q) {
+      $('askButton').disabled = true;
+      $('summaryButton').disabled = true;
+      $('message').textContent = 'Searching document…';
+      try {
+        const d = await api('/v1/ask', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            question: q,
+            limit: 5,
+            document_id: $('document').value || null,
+          }),
+        });
+        entry(d);
+        $('history').scrollTop = $('history').scrollHeight;
+        $('question').value = '';
+        $('message').textContent = 'Answer ready';
+      } catch (err) {
+        $('message').textContent = err.message;
+      } finally {
+        $('askButton').disabled = false;
+        $('summaryButton').disabled = false;
+      }
+    }
+
+    $('askForm').onsubmit = async e => {
+      e.preventDefault();
+      const q = $('question').value.trim();
+      if (!q) return;
+      await submitQuestion(q);
+    };
+
+    $('summaryButton').onclick = async () => {
+      await submitQuestion('Summarize this document');
+    };
+
+    (async () => {
+      try {
+        const u = await api('/auth/me');
+        showUser(u);
+        await loadDocs();
+      } catch {
+        showUser(null);
+      }
+    })();
+  </script>
+</body>
+</html>

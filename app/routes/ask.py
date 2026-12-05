@@ -1,22 +1,26 @@
+from functools import lru_cache
 import re
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException
+from openai import OpenAI
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.auth import current_user
+from app.config import settings
 from app.database import get_db
-from app.models import Document, DocumentChunk
+from app.models import Document, DocumentChunk, QuestionHistory, User
+from app.services.document_summary import is_summary_request, summarize_document
 from app.services.embeddings import embed_texts
-
 
 router = APIRouter(prefix="/v1/ask", tags=["question answering"])
 
 
 class AskRequest(BaseModel):
     question: str = Field(min_length=1, max_length=2000)
-    limit: int = Field(default=5, ge=1, le=10)
+    limit: int = Field(default=8, ge=1, le=15)
     document_id: UUID | None = None
 
 
@@ -30,7 +34,7 @@ STOP_WORDS = {
     "were", "what", "when", "where", "which", "who", "why", "will", "with",
     "would", "you", "your", "yours", "document", "documents", "according",
     "based", "please", "tell", "explain", "describe", "discuss", "says",
-    "say", "about", "mentioned", "mentions", "state", "states","system", "device", "laptop", "computer", "machine",
+    "say", "about", "mentioned", "mentions", "state", "states",
 }
 
 NAVIGATION_MARKERS = (
@@ -46,14 +50,41 @@ PAGE_FURNITURE_RE = re.compile(
     flags=re.IGNORECASE,
 )
 
+PAGE_QUERY_RE = re.compile(
+    r"\bpage\s*(?:no\.?|number)?\s*(\d+)\b",
+    flags=re.IGNORECASE,
+)
+
 FIGURE_OR_TABLE_CAPTION_RE = re.compile(
     r"^\s*(?:figure|fig\.|table|plate|photo|photograph)\s+\d+(?:\.\d+)*\s*[:.-]",
     flags=re.IGNORECASE,
 )
 
 
+@lru_cache(maxsize=1)
+def _get_gemini_client():
+    from google import genai
+
+    return genai.Client(
+        api_key=settings.gemini_api_key,
+        http_options={"api_version": "v1beta"},
+    )
+
+
+@lru_cache(maxsize=1)
+def _get_openai_client():
+    return OpenAI(api_key=settings.openai_api_key)
+
+
+def extract_requested_page(question: str) -> int | None:
+    match = PAGE_QUERY_RE.search(question)
+    if not match:
+        return None
+    page_num = int(match.group(1))
+    return page_num if page_num >= 1 else None
+
+
 def normalize_pdf_text(text: str) -> str:
-    """Normalize common PDF extraction artifacts without changing meaning."""
     text = re.sub(r"https?://\S+", " ", text or "", flags=re.IGNORECASE)
     text = PAGE_FURNITURE_RE.sub(" ", text or "")
     text = text.replace("\u00ad", "")
@@ -63,16 +94,26 @@ def normalize_pdf_text(text: str) -> str:
 
 
 def is_navigation_chunk(text: str) -> bool:
-    """Detect obvious indexes and contents pages."""
     lowered = (text or "").lower()
     if any(marker in lowered for marker in NAVIGATION_MARKERS):
         return True
 
-    # Many PDF contents pages contain many short dotted/numbered entries.
     words = re.findall(r"\b[\w'-]+\b", lowered)
     page_number_hits = len(re.findall(r"\b\d{1,3}\s*$", lowered))
     dotted_leaders = len(re.findall(r"\.{3,}", lowered))
     return len(words) > 20 and (dotted_leaders >= 2 or page_number_hits >= 3)
+
+
+def is_website_navigation(text: str) -> bool:
+    lowered = (text or "").lower()
+    markers = (
+        "top single-core results",
+        "top multi-core results",
+        "benchmark charts",
+        "sign up log in",
+        "privacy policy terms of use",
+    )
+    return sum(marker in lowered for marker in markers) >= 2
 
 
 def tokenize(text: str) -> set[str]:
@@ -92,13 +133,10 @@ def clean_sentence(sentence: str) -> str:
 
 
 def split_passage(text: str) -> list[str]:
-    """Split prose into candidate sentences while retaining table-like chunks."""
     text = normalize_pdf_text(text)
     if not text:
         return []
 
-    # PDF tables are often extracted as a single line without sentence punctuation.
-    # Keep the full passage as a candidate as well as sentence-sized candidates.
     sentences = re.split(r"(?<=[.!?])\s+(?=[A-Z0-9(\"'])", text)
     cleaned = [clean_sentence(sentence) for sentence in sentences]
     cleaned = [
@@ -127,30 +165,16 @@ def score_candidate(
 
     coverage = len(overlap) / len(question_terms)
     precision = len(overlap) / len(candidate_terms)
+    retrieval_score = 1.0 - min(max(retrieval_distance, 0.0), 2.0) / 2.0
 
-    retrieval_score = 1.0 - min(
-        max(retrieval_distance, 0.0),
-        2.0,
-    ) / 2.0
+    return 0.75 * coverage + 0.15 * precision + 0.10 * retrieval_score
 
-    # Prioritize matching the actual question over vector distance.
-    return (
-        0.75 * coverage
-        + 0.15 * precision
-        + 0.10 * retrieval_score
-    )
 
 def extract_relevant_window(
     text: str,
     question_terms: set[str],
-    window_words: int = 12,
+    window_words: int = 16,
 ) -> str:
-    """
-    Extract a compact region around question terms from flattened PDF text.
-
-    Useful for tables/forms where PDF extraction removes row boundaries and
-    turns an entire page into one long line.
-    """
     text = normalize_pdf_text(text)
     words = text.split()
 
@@ -158,7 +182,6 @@ def extract_relevant_window(
         return text
 
     matching_indexes = []
-
     for index, word in enumerate(words):
         normalized = re.sub(r"[^a-z0-9]", "", word.lower())
         if normalized in question_terms:
@@ -167,14 +190,12 @@ def extract_relevant_window(
     if not matching_indexes:
         return text
 
-    # Prefer the densest cluster of question-term matches.
     best_start = matching_indexes[0]
     best_score = -1
 
     for index in matching_indexes:
         start = max(0, index - window_words)
         end = min(len(words), index + window_words + 1)
-
         window_terms = tokenize(" ".join(words[start:end]))
         score = len(window_terms & question_terms)
 
@@ -184,30 +205,10 @@ def extract_relevant_window(
 
     start = max(0, best_start - window_words)
     end = min(len(words), best_start + window_words + 1)
-
     return clean_sentence(" ".join(words[start:end]))
 
-def is_website_navigation(text: str) -> bool:
-    """Detect navigation menus in PDFs captured from web pages."""
-    lowered = (text or "").lower()
-
-    markers = (
-        "top single-core results",
-        "top multi-core results",
-        "benchmark charts",
-        "sign up log in",
-        "privacy policy terms of use",
-    )
-
-    return sum(marker in lowered for marker in markers) >= 2
 
 def build_extractive_answer(question: str, sources: list[dict]) -> str:
-    """
-    Build a grounded extractive answer from retrieved PDF passages.
-
-    This is deliberately model/provider agnostic: it does not assume a
-    particular thesis, topic, hardware list, or document structure.
-    """
     if not sources:
         return (
             "I couldn't find relevant passages to answer this question. "
@@ -216,10 +217,7 @@ def build_extractive_answer(question: str, sources: list[dict]) -> str:
 
     question_terms = tokenize(question)
     if not question_terms:
-        return (
-            "Please ask a more specific question so I can identify relevant "
-            "passages in the document."
-        )
+        return clean_sentence(sources[0].get("text", ""))[:500]
 
     candidates: list[dict] = []
     seen: set[str] = set()
@@ -229,19 +227,17 @@ def build_extractive_answer(question: str, sources: list[dict]) -> str:
         if (
             not raw_text
             or is_navigation_chunk(raw_text)
-         or is_website_navigation(raw_text)
+            or is_website_navigation(raw_text)
         ):
             continue
-        raw_text = extract_relevant_window(
-                raw_text,
-                question_terms,
-             )
+
+        windowed_text = extract_relevant_window(raw_text, question_terms)
         try:
             distance = float(source.get("cosine_distance", 1.0))
         except (TypeError, ValueError):
             distance = 1.0
 
-        for sentence_index, sentence in enumerate(split_passage(raw_text)):
+        for sentence_index, sentence in enumerate(split_passage(windowed_text)):
             lowered = sentence.lower()
             if any(marker in lowered for marker in NAVIGATION_MARKERS):
                 continue
@@ -271,54 +267,85 @@ def build_extractive_answer(question: str, sources: list[dict]) -> str:
         )
 
     candidates.sort(key=lambda item: item["score"], reverse=True)
-    # Return the strongest evidence passage only.
-    best = candidates[0]
+    return candidates[0]["sentence"]
 
-    return best["sentence"]
-    selected: list[dict] = []
 
-    for candidate in candidates:
-        duplicate = False
+def synthesize_llm_answer(
+    question: str,
+    sources: list[dict],
+    recent_history: list[tuple[str, str]] | None = None,
+) -> str | None:
+    """Generate a cited answer using Gemini or OpenAI if configured."""
+    if settings.llm_provider not in ("openai", "gemini"):
+        return None
 
-        for existing in selected:
-            overlap = len(candidate["terms"] & existing["terms"])
-            smallest = max(
-                1,
-                min(len(candidate["terms"]), len(existing["terms"]))
-            )
-
-            if overlap / smallest >= 0.85:
-                duplicate = True
-                break
-
-        if not duplicate:
-            selected.append(candidate)
-
-        if len(selected) >= 2:
-            break
-
-    # Drop substantially weaker evidence once a strong candidate exists.
-    if selected:
-        best_score = max(item["score"] for item in selected)
-        selected = [
-            item for item in selected
-            if item["score"] >= best_score * 0.75
-        ]
-
-    selected.sort(
-        key=lambda item: (
-            item["source_index"],
-            item["sentence_index"],
+    context_blocks = []
+    for idx, src in enumerate(sources, start=1):
+        context_blocks.append(
+            f"[Source {idx} | {src['filename']} | Page {src['page_number']}]\n{src['text']}"
         )
+
+    history_block = ""
+    if recent_history:
+        turns = [
+            f"User: {q}\nAssistant: {a[:400]}"
+            for q, a in recent_history
+        ]
+        history_block = "Recent conversation:\n" + "\n---\n".join(turns) + "\n\n"
+
+    system_prompt = (
+        "You are DocuMind, a helpful and precise document assistant. "
+        "Answer the user's question thoroughly using ONLY the provided document excerpts. "
+        "Cite page numbers inline like [Page 3]. Use clear plain text or simple '-' bullets "
+        "(avoid '**' markdown asterisks). If the document excerpts genuinely do not contain "
+        "information to answer the question, state clearly what is missing without inventing facts."
+    )
+    joined_context = "\n\n".join(context_blocks)
+    user_prompt = (
+        f"{history_block}"
+        f"Document Excerpts:\n\n{joined_context}\n\n"
+        f"Current Question: {question}"
     )
 
-    return "\n\n".join(
-        item["sentence"] for item in selected
-    )
+    try:
+        if settings.llm_provider == "gemini":
+            if not settings.gemini_api_key:
+                return None
+            from google.genai import types
+
+            client = _get_gemini_client()
+            response = client.models.generate_content(
+                model=settings.llm_model,
+                contents=user_prompt,
+                config=types.GenerateContentConfig(
+                    system_instruction=system_prompt,
+                    temperature=settings.llm_temperature,
+                ),
+            )
+            return response.text.strip() if response.text else None
+
+        if settings.llm_provider == "openai":
+            if not settings.openai_api_key:
+                return None
+            client = _get_openai_client()
+            response = client.chat.completions.create(
+                model=settings.llm_model,
+                temperature=settings.llm_temperature,
+                messages=[
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_prompt},
+                ],
+            )
+            content = response.choices[0].message.content
+            return content.strip() if content else None
+
+        return None
+    except Exception as exc:
+        print("LLM ASK ERROR:", repr(exc))
+        return None
 
 
 def filter_sources(sources: list[dict]) -> list[dict]:
-    """Remove navigation and index chunks from returned evidence."""
     return [
         source
         for source in sources
@@ -329,12 +356,6 @@ def filter_sources(sources: list[dict]) -> list[dict]:
 
 
 def is_relevant_enough(question: str, sources: list[dict]) -> bool:
-    """
-    Require both semantic retrieval quality and lexical evidence.
-
-    Vector similarity finds semantically related chunks, while token overlap
-    prevents unrelated nearby chunks from being treated as answers.
-    """
     meaningful = [
         source for source in filter_sources(sources)
         if len((source.get("text") or "").split()) >= 8
@@ -355,11 +376,9 @@ def is_relevant_enough(question: str, sources: list[dict]) -> bool:
         source_terms = tokenize(source.get("text", ""))
         overlap = question_terms & source_terms
 
-        # Strong semantic match plus at least one meaningful shared term.
         if distance <= 0.60 and overlap:
             return True
 
-        # Slightly weaker semantic matches need stronger lexical evidence.
         coverage = len(overlap) / max(len(question_terms), 1)
         if distance <= 0.75 and coverage >= 0.50:
             return True
@@ -367,10 +386,35 @@ def is_relevant_enough(question: str, sources: list[dict]) -> bool:
     return False
 
 
+def _save_and_return(
+    db: Session,
+    user: User,
+    document_id: UUID | None,
+    question: str,
+    answer: str,
+    sources: list[dict],
+) -> dict:
+    db.add(
+        QuestionHistory(
+            user_id=user.id,
+            document_id=document_id,
+            question=question,
+            answer=answer,
+        )
+    )
+    db.commit()
+    return {
+        "question": question,
+        "answer": answer,
+        "sources": sources,
+    }
+
+
 @router.post("")
 def ask_question(
     request: AskRequest,
     db: Session = Depends(get_db),
+    user: User = Depends(current_user),
 ):
     question = request.question.strip()
     if not question:
@@ -379,7 +423,117 @@ def ask_question(
             detail="Question cannot be empty.",
         )
 
-    query_embedding = embed_texts([question])[0]
+    # Verify tenant ownership if a specific document_id is requested
+    if request.document_id is not None:
+        owned_doc = db.scalar(
+            select(Document.id).where(
+                Document.id == request.document_id,
+                Document.owner_id == user.id,
+            )
+        )
+        if owned_doc is None:
+            raise HTTPException(status_code=404, detail="Document not found.")
+
+    # 1. Handle explicit page lookups FIRST (e.g. "what is on page 2?" or "summarize page 2")
+    requested_page = extract_requested_page(question)
+    if requested_page is not None:
+        page_stmt = (
+            select(DocumentChunk, Document.filename)
+            .join(Document, Document.id == DocumentChunk.document_id)
+            .where(
+                Document.owner_id == user.id,
+                DocumentChunk.page_number == requested_page,
+            )
+            .order_by(DocumentChunk.document_id, DocumentChunk.chunk_index)
+            .limit(20)
+        )
+        if request.document_id is not None:
+            page_stmt = page_stmt.where(
+                DocumentChunk.document_id == request.document_id
+            )
+
+        page_rows = db.execute(page_stmt).all()
+        if not page_rows:
+            answer = (
+                f"I couldn't find any content on page {requested_page} "
+                "of the selected document."
+            )
+            return _save_and_return(
+                db, user, request.document_id, question, answer, []
+            )
+
+        page_sources = [
+            {
+                "document_id": str(chunk.document_id),
+                "filename": filename,
+                "page_number": chunk.page_number,
+                "chunk_index": chunk.chunk_index,
+                "text": chunk.text,
+                "cosine_distance": 0.0,
+            }
+            for chunk, filename in page_rows
+        ]
+        answer = synthesize_llm_answer(question, page_sources) or "\n\n".join(
+            src["text"] for src in page_sources
+        )
+        return _save_and_return(
+            db, user, request.document_id, question, answer, page_sources
+        )
+
+    # 2. Handle document-wide summary or general overview questions
+    if is_summary_request(question):
+        summary_stmt = (
+            select(DocumentChunk, Document.filename)
+            .join(Document, Document.id == DocumentChunk.document_id)
+            .where(Document.owner_id == user.id)
+            .order_by(
+                DocumentChunk.document_id,
+                DocumentChunk.page_number,
+                DocumentChunk.chunk_index,
+            )
+            .limit(80)
+        )
+        if request.document_id is not None:
+            summary_stmt = summary_stmt.where(
+                DocumentChunk.document_id == request.document_id
+            )
+
+        summary_rows = db.execute(summary_stmt).all()
+        ordered_chunks = [
+            {
+                "document_id": str(chunk.document_id),
+                "filename": filename,
+                "page_number": chunk.page_number,
+                "chunk_index": chunk.chunk_index,
+                "text": chunk.text,
+            }
+            for chunk, filename in summary_rows
+        ]
+        answer = summarize_document(ordered_chunks)
+        return _save_and_return(
+            db, user, request.document_id, question, answer, ordered_chunks[:4]
+        )
+
+    # 3. Fetch recent conversation turns to support follow-up questions
+    hist_stmt = select(QuestionHistory).where(QuestionHistory.user_id == user.id)
+    if request.document_id is not None:
+        hist_stmt = hist_stmt.where(
+            QuestionHistory.document_id == request.document_id
+        )
+    recent_records = db.scalars(
+        hist_stmt.order_by(QuestionHistory.created_at.desc()).limit(2)
+    ).all()
+    recent_history = [
+        (rec.question, rec.answer) for rec in reversed(recent_records)
+    ]
+
+    # Enrich short follow-up queries with the last user question for better retrieval
+    retrieval_query = question
+    if recent_history and len(question.split()) <= 8:
+        retrieval_query = f"{recent_history[-1][0]} {question}"
+
+    # 4. Semantic vector retrieval across user's document chunks
+    query_embedding = embed_texts([retrieval_query])[0]
     distance = DocumentChunk.embedding.cosine_distance(
         query_embedding
     ).label("cosine_distance")
@@ -387,7 +541,10 @@ def ask_question(
     statement = (
         select(DocumentChunk, Document.filename, distance)
         .join(Document, Document.id == DocumentChunk.document_id)
-        .where(DocumentChunk.embedding.is_not(None))
+        .where(
+            DocumentChunk.embedding.is_not(None),
+            Document.owner_id == user.id,
+        )
     )
 
     if request.document_id is not None:
@@ -410,22 +567,60 @@ def ask_question(
         for chunk, filename, cosine_distance in rows
     ]
 
-    sources = filter_sources(retrieved_sources)
+    sources = filter_sources(retrieved_sources) or retrieved_sources
 
+    if not sources:
+        answer = (
+            "I couldn't find any uploaded document content to answer this "
+            "question. Please upload a PDF first."
+        )
+        return _save_and_return(
+            db, user, request.document_id, question, answer, []
+        )
+
+    # 5. If an LLM (Gemini/OpenAI) is active, let it synthesize from top retrieved chunks
+    if settings.llm_provider in ("gemini", "openai"):
+        llm_answer = synthesize_llm_answer(
+            question, sources, recent_history=recent_history
+        )
+        if llm_answer:
+            return _save_and_return(
+                db, user, request.document_id, question, llm_answer, sources
+            )
+
+    # 6. Offline/mock fallback: enforce lexical + distance gate and extract best sentence
     if not is_relevant_enough(question, sources):
-        return {
-            "question": question,
-            "answer": (
-                "I couldn't find sufficiently relevant information in the "
-                "available documents to answer this question."
-            ),
-            "sources": [],
-        }
+        answer = (
+            "I couldn't find sufficiently relevant information in the "
+            "available documents to answer this question."
+        )
+        return _save_and_return(
+            db, user, request.document_id, question, answer, []
+        )
 
     answer = build_extractive_answer(question, sources)
+    return _save_and_return(
+        db, user, request.document_id, question, answer, sources
+    )
 
-    return {
-        "question": question,
-        "answer": answer,
-        "sources": sources,
-    }
+
+@router.get("/history")
+def history(
+    document_id: UUID | None = None,
+    db: Session = Depends(get_db),
+    user: User = Depends(current_user),
+):
+    statement = select(QuestionHistory).where(QuestionHistory.user_id == user.id)
+    if document_id is not None:
+        statement = statement.where(QuestionHistory.document_id == document_id)
+    records = db.scalars(
+        statement.order_by(QuestionHistory.created_at.desc()).limit(100)
+    ).all()
+    return [
+        {
+            "question": item.question,
+            "answer": item.answer,
+            "document_id": str(item.document_id) if item.document_id else None,
+        }
+        for item in reversed(records)
+    ]

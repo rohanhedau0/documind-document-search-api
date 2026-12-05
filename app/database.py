@@ -10,11 +10,17 @@ class Base(DeclarativeBase):
     """Base class for all SQLAlchemy models."""
 
 
+connect_args = {}
+if settings.database_url.startswith("postgresql"):
+    connect_args["options"] = "-c statement_timeout=15000"
+
 engine = create_engine(
     settings.database_url,
     pool_pre_ping=True,
-    pool_size=3,
-    max_overflow=2,
+    pool_size=5,
+    max_overflow=5,
+    pool_recycle=300,
+    connect_args=connect_args,
 )
 
 SessionLocal = sessionmaker(
