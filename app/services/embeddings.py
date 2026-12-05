@@ -19,6 +19,16 @@ def get_local_model() -> Any:
     return TextEmbedding(model_name=model_name)
 
 
+@lru_cache(maxsize=1)
+def get_gemini_embed_client():
+    from google import genai
+
+    return genai.Client(
+        api_key=settings.gemini_api_key,
+        http_options={"api_version": "v1beta"},
+    )
+
+
 def embed_texts(texts: list[str]) -> list[list[float]]:
     """Convert text strings into embeddings using the configured provider."""
     if not texts:
@@ -31,9 +41,22 @@ def embed_texts(texts: list[str]) -> list[list[float]]:
         mock_vector = [1.0] + [0.0] * (VECTOR_DIMENSIONS - 1)
         return [mock_vector.copy() for _ in texts]
 
+    if settings.embedding_provider == "gemini":
+        if not settings.gemini_api_key:
+            raise RuntimeError("GEMINI_API_KEY is missing.")
+        from google.genai import types
+
+        client = get_gemini_embed_client()
+        response = client.models.embed_content(
+            model="gemini-embedding-001",
+            contents=texts,
+            config=types.EmbedContentConfig(output_dimensionality=VECTOR_DIMENSIONS),
+        )
+        return [item.values for item in response.embeddings]
+
     if settings.embedding_provider == "local":
         model = get_local_model()
-        vectors = list(model.embed(texts))
+        vectors = list(model.embed(texts, batch_size=16))
         return [vec.tolist() for vec in vectors]
 
     if not settings.openai_api_key:

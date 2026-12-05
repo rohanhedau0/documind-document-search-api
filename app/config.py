@@ -9,7 +9,7 @@ class Settings(BaseSettings):
     database_url: str
     allowed_origins: str = "http://127.0.0.1:8000,http://localhost:8000"
     openai_api_key: str | None = None
-    embedding_provider: Literal["openai", "mock", "local"] = "openai"
+    embedding_provider: Literal["openai", "gemini", "mock", "local"] = "gemini"
     embedding_model: str = "text-embedding-3-small"
     local_embedding_model: str = "sentence-transformers/all-MiniLM-L6-v2"
     llm_provider: Literal["openai", "gemini", "mock"] = "openai"
