@@ -1,4 +1,5 @@
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 from fastapi import FastAPI, Request
 from fastapi.responses import FileResponse
@@ -35,9 +36,12 @@ async def add_security_headers(request: Request, call_next):
     return response
 
 
+STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
+
+
 @app.get("/app", include_in_schema=False)
 def web_app():
-    return FileResponse("static/index.html")
+    return FileResponse(STATIC_DIR / "index.html")
 
 
 app.include_router(auth_router)

@@ -35,5 +35,8 @@ Thumbs.db
 .vscode/
 .idea/
 
+# Local model cache
+.cache/
+
 codebase*.txt
 uploads/

@@ -12,7 +12,8 @@ from app.services.ingestion import ingest_document
 
 router = APIRouter(prefix="/v1/documents", tags=["documents"])
 
-UPLOAD_DIR = Path("uploads")
+PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
+UPLOAD_DIR = PROJECT_ROOT / "uploads"
 MAX_FILE_SIZE = 10 * 1024 * 1024  # 10 MiB
 
 

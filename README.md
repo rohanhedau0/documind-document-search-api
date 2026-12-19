@@ -194,6 +194,38 @@ Open the interactive API documentation:
 
 The first embedding request may take longer while the model is downloaded and initialized.
 
+## Deployment
+
+This repository includes ready-to-use deployment configuration for cloud hosting.
+
+### Render (Blueprint)
+
+`render.yaml` defines a free Render web service that:
+
+- Installs Python dependencies and pre-downloads the local embedding model
+- Runs Alembic migrations at startup
+- Serves the API and web UI on `https://<service-name>.onrender.com`
+- Uses the existing Neon PostgreSQL + pgvector database
+
+**Steps:**
+
+1. Push this repository to GitHub (already done).
+2. Sign in to [Render](https://dashboard.render.com) and click **New → Blueprint**.
+3. Select this repository. Render reads `render.yaml` and prompts for the secret values:
+   - `DATABASE_URL` — your Neon PostgreSQL connection string (`postgresql+psycopg2://...`)
+   - `GEMINI_API_KEY` — your Google Gemini API key
+4. Click **Apply**. After the build finishes, open the service URL and visit `/app` for the web UI or `/docs` for the API docs.
+
+### Docker / Other Platforms
+
+A `Dockerfile` is included for platforms that run containers (Railway, Koyeb, Fly.io, Hugging Face Spaces, etc.). Set the same environment variables from `.env.example` and expose `$PORT`. A `Procfile` is also included for buildpack-based platforms.
+
+### Production Notes
+
+- Set `ENVIRONMENT=production` so session cookies are marked `Secure`.
+- Uploaded PDFs are stored on local disk (`uploads/`). On ephemeral cloud filesystems they persist only for the lifetime of the instance; extracted chunks and embeddings live in PostgreSQL and are unaffected.
+- Make sure your database has the `pgvector` extension enabled and migrations applied (`python -m alembic upgrade head`).
+
 ## Project Structure
 
 ```text
