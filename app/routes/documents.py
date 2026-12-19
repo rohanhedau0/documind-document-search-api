@@ -30,6 +30,7 @@ async def upload_document(
             detail="Only PDF files are supported.",
         )
 
+    # Read file content in one go (max 10 MiB + 1 byte for header check).
     content = await file.read(MAX_FILE_SIZE + 1)
 
     if len(content) > MAX_FILE_SIZE:
@@ -38,10 +39,17 @@ async def upload_document(
             detail="File exceeds the 10 MiB upload limit.",
         )
 
+    # Verify PDF magic bytes and content type.
     if not content.startswith(b"%PDF-"):
         raise HTTPException(
             status_code=415,
             detail="The uploaded file is not recognized as a PDF.",
+        )
+
+    if file.content_type != "application/pdf":
+        raise HTTPException(
+            status_code=415,
+            detail="File content type must be application/pdf.",
         )
 
     document_id = uuid4()
